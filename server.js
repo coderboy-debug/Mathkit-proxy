@@ -1,5 +1,7 @@
 const crypto = require('crypto');
-const dns = require('dns').promises;
+const dns = require('dns');
+dns.setDefaultResultOrder('ipv4first');
+const dnsPromises = dns.promises;
 const net = require('net');
 const path = require('path');
 const express = require('express');
@@ -8,6 +10,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const SESSION_TTL = 60 * 60 * 1000;
 const sessions = new Map();
+const ALLOWED_HOSTS = ['poki.com', 'crazygames.com'];
 const HOP_BY_HOP_HEADERS = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'te', 'trailer', 'transfer-encoding', 'upgrade', 'content-length', 'content-encoding',
@@ -63,6 +66,10 @@ function isPrivateAddress(address) {
 }
 
 async function assertSafeTarget(target, req) {
+  const hostname = target.hostname.toLowerCase();
+  if (!ALLOWED_HOSTS.some((domain) => hostname === domain || hostname.endsWith('.' + domain))) {
+    throw new Error('Nur Poki und CrazyGames sind verfügbar.');
+  }
   const requestHosts = [req.hostname, req.get('x-forwarded-host') || '']
     .map((host) => host.split(':')[0].toLowerCase()).filter(Boolean);
   const configuredHost = (process.env.PUBLIC_HOST || '').replace(/^https?:\/\//, '').split('/')[0].split(':')[0].toLowerCase();
@@ -70,7 +77,7 @@ async function assertSafeTarget(target, req) {
       (configuredHost && target.hostname.toLowerCase() === configuredHost)) {
     throw new Error('Der Proxy darf sich nicht selbst aufrufen.');
   }
-  const records = await dns.lookup(target.hostname, { all: true, verbatim: true });
+  const records = await dnsPromises.lookup(target.hostname, { all: true, verbatim: true });
   if (!records.length || records.some((record) => isPrivateAddress(record.address))) {
     throw new Error('Lokale, private oder reservierte Netzwerkadressen sind gesperrt.');
   }
@@ -184,7 +191,7 @@ app.get('/proxy', async (req, res) => {
     const { Readable } = require('stream');
     Readable.fromWeb(upstream.body).pipe(res);
   } catch (error) {
-    const status = /gesperrt|selbst|URL|HTTP\(S\)/i.test(error.message) ? 400 : 502;
+    const status = /gesperrt|selbst|URL|HTTP\(S\)|Nur Poki/i.test(error.message) ? 400 : 502;
     res.status(status).type('text/plain').send(`Proxy-Fehler: ${error.message}`);
   }
 });

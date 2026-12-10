@@ -1,5 +1,0 @@
-node_modules/
-.env
-npm-debug.log*
-.DS_Store
-dist/samsung_tv_remote.app/Contents/Resources/samsung_token.txt

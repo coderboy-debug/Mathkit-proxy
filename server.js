@@ -17,42 +17,6 @@ const DNS_CACHE_TTL = 60 * 1000;
 const sessions = new Map();
 const dnsCache = new Map();
 
-// Alle Poki-, CrazyGames- und zugehörigen Game-CDN-Domains
-const ALLOWED_HOSTS = [
-  'poki.com',
-  'poki-cdn.com',
-  'poki-gdn.com',
-  'poki.io',
-  'pokicdn.com',
-  'crazygames.com',
-  'crazygames.de',
-  'crazygames.nl',
-  'crazygames.fr',
-  'crazygames.es',
-  'crazygames.it',
-  'crazygames.co.uk',
-  'crazygames.com.br',
-  'crazygames.jp',
-  'cg-cdn.com',
-  'crazygames-cdn.com',
-  // Gängige Asset- & Engine-CDNs für HTML5/WebGL-Spiele auf Poki & CrazyGames
-  'gamedistribution.com',
-  'gamearter.com',
-  'construct.net',
-  'playcanvas.com',
-  'unity3d.com',
-  'itch.zone',
-  'jsdelivr.net',
-  'unpkg.com',
-  'cdnjs.cloudflare.com',
-  'googleapis.com',
-  'gstatic.com',
-  'cloudfront.net',
-  'amazonaws.com',
-  'akamaized.net',
-  'hwcdn.net'
-];
-
 const STRIP_RESPONSE_HEADERS = new Set([
   'connection',
   'keep-alive',
@@ -78,7 +42,7 @@ const STRIP_RESPONSE_HEADERS = new Set([
 
 app.disable('x-powered-by');
 app.use(express.static(path.join(__dirname, 'public'), { index: 'index.html', maxAge: '1h' }));
-app.use('/proxy', express.raw({ type: '*/*', limit: '15mb' }));
+app.use('/proxy', express.raw({ type: '*/*', limit: '20mb' }));
 
 function encodeUrl(value) {
   return Buffer.from(value, 'utf8').toString('base64url');
@@ -153,15 +117,8 @@ function isPrivateAddress(address) {
   return true;
 }
 
-function isAllowedHost(hostname) {
-  return ALLOWED_HOSTS.some((domain) => hostname === domain || hostname.endsWith('.' + domain));
-}
-
 async function assertSafeTarget(target, req) {
   const hostname = target.hostname.toLowerCase();
-  if (!isAllowedHost(hostname)) {
-    throw new Error('Nur Poki und CrazyGames sind verfügbar.');
-  }
 
   const requestHosts = [req.hostname, req.get('x-forwarded-host') || '']
     .map((host) => host.split(':')[0].toLowerCase())
@@ -182,24 +139,31 @@ async function assertSafeTarget(target, req) {
 
   const cached = dnsCache.get(hostname);
   if (cached && cached.expires > Date.now()) {
-    if (!cached.safe) throw new Error('Lokale, private oder reservierte Netzwerkadressen sind gesperrt.');
+    if (!cached.safe) throw new Error('Lokale oder private Netzwerkadressen sind gesperrt.');
     return;
   }
 
   const records = await dnsPromises.lookup(hostname, { all: true, verbatim: true });
   const safe = records.length > 0 && !records.some((record) => isPrivateAddress(record.address));
-  if (dnsCache.size > 1000) dnsCache.clear();
+  if (dnsCache.size > 2000) dnsCache.clear();
   dnsCache.set(hostname, { safe, expires: Date.now() + DNS_CACHE_TTL });
 
   if (!safe) {
-    throw new Error('Lokale, private oder reservierte Netzwerkadressen sind gesperrt.');
+    throw new Error('Lokale oder private Netzwerkadressen sind gesperrt.');
   }
 }
 
-function getPlatformReferer(target) {
-  const host = target.hostname.toLowerCase();
-  if (host.includes('poki')) return 'https://poki.com/';
-  if (host.includes('crazygames') || host.includes('cg-cdn')) return 'https://www.crazygames.com/';
+function resolveUpstreamReferer(target, req) {
+  const rawRef = req.get('referer');
+  if (rawRef) {
+    try {
+      const refUrl = new URL(rawRef);
+      const encoded = refUrl.searchParams.get('url');
+      if (encoded) {
+        return decodeUrl(encoded).href;
+      }
+    } catch (_) {}
+  }
   return target.origin + '/';
 }
 
@@ -255,13 +219,29 @@ function buildClientHook(baseHref) {
     const P = '/proxy?url=';
     let BASE = ${JSON.stringify(baseHref)};
 
+    const decodeProxy = (raw) => {
+      try {
+        const u = new URL(raw, location.origin);
+        if (u.pathname === '/proxy' && u.searchParams.has('url')) {
+          const b64 = u.searchParams.get('url').replace(/-/g, '+').replace(/_/g, '/');
+          const padded = b64.padEnd(Math.ceil(b64.length / 4) * 4, '=');
+          const bin = atob(padded);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          return new TextDecoder().decode(bytes);
+        }
+      } catch (_) {}
+      return null;
+    };
+
     const enc = (u) => {
       try {
         if (!u) return u;
         const raw = typeof u === 'string' ? u : (u instanceof URL ? u.href : String(u));
-        if (!raw || raw.startsWith(P) || /^(?:#|data:|blob:|javascript:|mailto:|about:)/i.test(raw.trim())) return raw;
-        const resolved = new URL(raw, BASE);
-        if (resolved.origin === location.origin && resolved.pathname === '/proxy') return raw;
+        const trimmed = raw.trim();
+        if (!trimmed || trimmed.startsWith(P) || /^(?:#|data:|blob:|javascript:|mailto:|about:)/i.test(trimmed)) return raw;
+        if (decodeProxy(trimmed)) return raw;
+        const resolved = new URL(trimmed, BASE);
         if (!/^https?:$/.test(resolved.protocol)) return raw;
         const bytes = new TextEncoder().encode(resolved.href);
         let bin = '';
@@ -272,6 +252,21 @@ function buildClientHook(baseHref) {
         return u;
       }
     };
+
+    // Referrer für Spiele-SDKs auf die echte Seiten-URL setzen
+    try {
+      Object.defineProperty(document, 'referrer', {
+        configurable: true,
+        get() { return BASE; }
+      });
+    } catch (_) {}
+
+    // ServiceWorker-Fehler unter /proxy verhindern
+    if (navigator.serviceWorker) {
+      try {
+        navigator.serviceWorker.register = () => Promise.resolve({});
+      } catch (_) {}
+    }
 
     const origFetch = window.fetch;
     window.fetch = function(input, init) {
@@ -294,6 +289,14 @@ function buildClientHook(baseHref) {
     window.open = function(url, ...rest) {
       return origWinOpen.call(this, enc(url), ...rest);
     };
+
+    if (window.Worker) {
+      const OrigWorker = window.Worker;
+      window.Worker = function(scriptURL, options) {
+        return new OrigWorker(enc(scriptURL), options);
+      };
+      window.Worker.prototype = OrigWorker.prototype;
+    }
 
     if (navigator.sendBeacon) {
       const origBeacon = navigator.sendBeacon.bind(navigator);
@@ -340,35 +343,57 @@ function buildClientHook(baseHref) {
       return origSetAttr.call(this, name, value);
     };
 
-    const wrapHistory = (fnName) => {
-      const orig = history[fnName];
-      history[fnName] = function(state, title, url) {
+    // Next.js / SPA-Navigation sauber über den Proxy auflösen (Fix für Poki-404 & CrazyGames-/proxy-Bug)
+    const handleHistory = (fnName, orig) => {
+      return function(state, title, url) {
         if (url != null) {
           try {
-            const next = new URL(String(url), BASE);
-            if (/^https?:$/.test(next.protocol)) {
-              BASE = next.href;
-              url = enc(BASE);
-              if (window.parent && window.parent !== window) {
-                window.parent.postMessage({ type: 'proxy:url', url: BASE }, '*');
+            const raw = String(url);
+            const alreadyDecoded = decodeProxy(raw);
+            let targetHref = alreadyDecoded;
+
+            if (!targetHref) {
+              const resolved = new URL(raw, BASE);
+              // Verhindern, dass /proxy jemals an poki.com oder crazygames.com angehängt wird
+              if (resolved.pathname === '/proxy') {
+                return orig.call(this, state, title, location.pathname + location.search);
               }
+              if (/^https?:$/.test(resolved.protocol)) {
+                targetHref = resolved.href;
+              }
+            }
+
+            if (targetHref) {
+              const cur = new URL(BASE);
+              const nxt = new URL(targetHref);
+              if (cur.origin + cur.pathname + cur.search !== nxt.origin + nxt.pathname + nxt.search) {
+                BASE = nxt.href;
+                if (window.parent && window.parent !== window) {
+                  window.parent.postMessage({ type: 'proxy:url', url: BASE }, '*');
+                }
+                if (fnName === 'pushState') {
+                  window.location.href = enc(BASE);
+                  return;
+                }
+              }
+              BASE = nxt.href;
+              url = enc(BASE);
             }
           } catch (_) {}
         }
         return orig.call(this, state, title, url);
       };
     };
-    wrapHistory('pushState');
-    wrapHistory('replaceState');
+
+    history.pushState = handleHistory('pushState', history.pushState);
+    history.replaceState = handleHistory('replaceState', history.replaceState);
   })();</script>`;
 }
 
 function rewriteMarkupChunk(chunk, base) {
-  // CSP-Meta-Tags und SRI-Integrity entfernen
   let out = chunk.replace(/<meta\b[^>]*http-equiv\s*=\s*(["']?)content-security-policy\1[^>]*>/gi, '');
   out = out.replace(/\s+(?:integrity|nonce)\s*=\s*(?:(["']).*?\1|[^\s"'=<>`]+)/gi, '');
 
-  // Attribut-URLs umschreiben (nur außerhalb von <script>/<style>)
   out = out.replace(/\b(href|src|action|poster)\s*=\s*(?:(["'])(.*?)\2|([^\s"'=<>`]+))/gi, (all, attr, quote, quoted, bare) => {
     const value = quote ? quoted : bare;
     const rewritten = proxied(value, base);
@@ -400,7 +425,6 @@ function rewriteHtml(html, target) {
     } catch (_) {}
   }
 
-  // HTML aufteilen, damit Inline-<script>-Code nicht von Regexen zerstört wird
   const parts = html.split(/(<script\b[\s\S]*?<\/script>|<style\b[\s\S]*?<\/style>)/gi);
   let out = parts
     .map((part) => {
@@ -424,7 +448,6 @@ function rewriteHtml(html, target) {
     })
     .join('');
 
-  // <base> entfernen, da alle relativen URLs bereits aufgelöst wurden
   out = out.replace(/<base\b[^>]*>/gi, '');
 
   const hook = buildClientHook(effectiveBase.href);
@@ -434,6 +457,11 @@ function rewriteHtml(html, target) {
     out = `${hook}${out}`;
   }
   return out;
+}
+
+function rewriteJs(code) {
+  // Frame-Busting verhindern, damit Spiele im Iframe nicht abbrechen
+  return code.replace(/\b(?:window\.)?top\.location\b/g, 'window.self.location');
 }
 
 function cookieHeaderFor(session, hostname) {
@@ -493,7 +521,7 @@ app.all('/proxy', async (req, res) => {
     const { session } = getSession(req, res);
 
     const method = req.method.toUpperCase();
-    const referer = getPlatformReferer(target);
+    const referer = resolveUpstreamReferer(target, req);
     const headers = {
       'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       'accept': req.get('accept') || '*/*',
@@ -502,7 +530,11 @@ app.all('/proxy', async (req, res) => {
     };
 
     if (method !== 'GET' && method !== 'HEAD') {
-      headers['origin'] = new URL(referer).origin;
+      try {
+        headers['origin'] = new URL(referer).origin;
+      } catch (_) {
+        headers['origin'] = target.origin;
+      }
     }
 
     for (const passthrough of ['content-type', 'range', 'if-none-match', 'if-modified-since']) {
@@ -560,11 +592,15 @@ app.all('/proxy', async (req, res) => {
       return sendCompressed(req, res, css, type);
     }
 
-    // Binärdateien (.wasm, .data, .js, Bilder, Audio) direkt ohne RAM-Puffer streamen
+    if (/javascript|ecmascript/i.test(type)) {
+      const js = rewriteJs(await upstream.text());
+      return sendCompressed(req, res, js, type);
+    }
+
     Readable.fromWeb(upstream.body).pipe(res);
   } catch (error) {
     if (res.headersSent) return res.end();
-    const status = /gesperrt|selbst|URL|HTTP\(S\)|Nur Poki/i.test(error.message) ? 400 : 502;
+    const status = /gesperrt|selbst|URL|HTTP\(S\)/i.test(error.message) ? 400 : 502;
     res.status(status).type('text/plain').send(`Proxy-Fehler: ${error.message}`);
   }
 });

@@ -155,13 +155,15 @@
     <iframe
       id="frame"
       title="Proxy-Inhalt"
-      referrerpolicy="no-referrer"
       allow="fullscreen; autoplay; gamepad; clipboard-write; cross-origin-isolated"
       allowfullscreen
     ></iframe>
   </section>
 
   <script>
+    window.__IS_PROXY_SHELL__ = true;
+    window.__ploc = window.location;
+
     const $ = (id) => document.getElementById(id);
     const frame = $('frame');
     const bar = $('proxyBar');
@@ -217,9 +219,10 @@
     });
 
     window.addEventListener('message', (e) => {
-      if (e.data && e.data.type === 'proxy:url' && typeof e.data.url === 'string') {
-        $('address').textContent = e.data.url;
-        history.replaceState({ url: e.data.url }, '', '#' + encode(e.data.url));
+      const payload = e.data && e.data.__glass_msg ? e.data.data : e.data;
+      if (payload && payload.type === 'proxy:url' && typeof payload.url === 'string') {
+        $('address').textContent = payload.url;
+        history.replaceState({ url: payload.url }, '', '#' + encode(payload.url));
       }
     });
 
